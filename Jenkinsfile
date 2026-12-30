@@ -1,0 +1,399 @@
+
+pipeline {
+    agent any
+
+    options {
+        skipDefaultCheckout(true)
+        timestamps()
+    }
+
+    environment {
+        ZOS_HOST = '204.13.233.194'
+        ZOS_PORT = '10443'
+
+        SOURCE_PDS = 'IDZGS3.SRINI.SOURCE'
+        COMPILE_JCL = 'IDZGS3.SRINI.JCL(CBLCMPLK)'
+        RUN_JCL = 'IDZGS3.SRINI.JCL(RUNJCL)'
+
+        // Maximum permitted return codes
+        MAX_COMPILE_RC = '4'
+        MAX_RUN_RC = '0'
+    }
+
+    stages {
+
+        stage('Checkout Source') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Build Information') {
+            steps {
+                echo "=================================="
+                echo "Branch Name : ${env.BRANCH_NAME}"
+                echo "Build Number: ${env.BUILD_NUMBER}"
+                echo "Workspace   : ${env.WORKSPACE}"
+                echo "=================================="
+            }
+        }
+
+        stage('Check Jenkins Environment') {
+            steps {
+                bat '''
+                    echo WINDOWS EXECUTION ACCOUNT
+                    whoami
+
+                    echo JAVA VERSION
+                    java -version
+
+                    echo NODE VERSION
+                    node --version
+
+                    echo NPM VERSION
+                    npm --version
+
+                    echo ZOWE LOCATION
+                    where zowe
+
+                    echo ZOWE VERSION
+                    zowe --version
+                '''
+            }
+        }
+
+        stage('Test zOSMF Connection') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'zosmf-credentials',
+                        usernameVariable: 'ZOS_USER',
+                        passwordVariable: 'ZOS_PASS'
+                    )
+                ]) {
+                    bat '''
+                        zowe zosmf check status ^
+                        --host %ZOS_HOST% ^
+                        --port %ZOS_PORT% ^
+                        --user %ZOS_USER% ^
+                        --password %ZOS_PASS% ^
+                        --reject-unauthorized false
+                    '''
+                }
+            }
+        }
+
+        stage('List Repository Files') {
+            steps {
+                bat 'dir'
+            }
+        }
+
+        stage('Detect Changed Files') {
+            steps {
+                script {
+
+                    def changedFiles = bat(
+                        script: '@git diff --name-only HEAD~1 HEAD',
+                        returnStdout: true
+                    ).trim()
+
+                    echo "Changed Files:"
+                    echo changedFiles
+
+                    def cobolFiles = changedFiles
+                        .readLines()
+                        .findAll {
+                            it.toLowerCase().endsWith('.cbl') ||
+                            it.toLowerCase().endsWith('.cob')
+                        }
+
+                    if (cobolFiles.isEmpty()) {
+                        echo "No COBOL files changed."
+                        env.COBOL_FILES = ''
+                    } else {
+                        echo "Changed COBOL Files: ${cobolFiles}"
+                        env.COBOL_FILES = cobolFiles.join(',')
+                    }
+                }
+            }
+        }
+
+        stage('Upload COBOL to zOS') {
+            when {
+                expression {
+                    return env.COBOL_FILES?.trim()
+                }
+            }
+
+            steps {
+                script {
+
+                    def files = env.COBOL_FILES.split(',')
+
+                    withCredentials([
+                        usernamePassword(
+                            credentialsId: 'zosmf-credentials',
+                            usernameVariable: 'ZOS_USER',
+                            passwordVariable: 'ZOS_PASS'
+                        )
+                    ]) {
+
+                        files.each { file ->
+
+                            def fileName = file.tokenize('/').last()
+
+                            def memberName = fileName
+                                .substring(0, fileName.lastIndexOf('.'))
+                                .toUpperCase()
+
+                            if (!(memberName ==~ /[A-Z0-9@#$]{1,8}/)) {
+                                error("Invalid PDS member name: ${memberName}")
+                            }
+
+                            echo "Uploading ${file} to ${SOURCE_PDS}(${memberName})"
+
+                            bat """
+                                zowe zos-files upload file-to-data-set "${file}" "${SOURCE_PDS}(${memberName})" ^
+                                --host %ZOS_HOST% ^
+                                --port %ZOS_PORT% ^
+                                --user %ZOS_USER% ^
+                                --password %ZOS_PASS% ^
+                                --reject-unauthorized false
+                            """
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Compile COBOL') {
+            when {
+                expression {
+                    return env.COBOL_FILES?.trim()
+                }
+            }
+
+            steps {
+                script {
+
+                    def files = env.COBOL_FILES.split(',')
+
+                    withCredentials([
+                        usernamePassword(
+                            credentialsId: 'zosmf-credentials',
+                            usernameVariable: 'ZOS_USER',
+                            passwordVariable: 'ZOS_PASS'
+                        )
+                    ]) {
+
+                        files.each { file ->
+
+                            def fileName = file.tokenize('/').last()
+
+                            def memberName = fileName
+                                .substring(0, fileName.lastIndexOf('.'))
+                                .toUpperCase()
+
+                            echo "=================================="
+                            echo "COMPILING COBOL"
+                            echo "Member: ${memberName}"
+                            echo "=================================="
+
+                            // Submit compilation job and wait for completion
+
+                            def output = bat(
+                                script: """
+                                    @zowe zos-jobs submit data-set "${COMPILE_JCL}" ^
+                                    --jcl-symbols "MEMBER=${memberName}" ^
+                                    --host %ZOS_HOST% ^
+                                    --port %ZOS_PORT% ^
+                                    --user %ZOS_USER% ^
+                                    --password %ZOS_PASS% ^
+                                    --reject-unauthorized false ^
+                                    --wait-for-output ^
+                                    --rfj
+                                """,
+                                returnStdout: true
+                            ).trim()
+
+                            echo "Compilation Job Response:"
+                            echo output
+
+                            // Extract job information from JSON
+
+                            def response = new groovy.json.JsonSlurperClassic().parseText(output)
+
+                            def jobInfo = [:]
+
+                            def extractValues
+                            extractValues = { obj ->
+                                if (obj instanceof Map) {
+                                    obj.each { key, value ->
+                                        if (key.toString().equalsIgnoreCase('jobid')) {
+                                            jobInfo.jobid = value
+                                        }
+                                        if (key.toString().equalsIgnoreCase('retcode')) {
+                                            jobInfo.retcode = value
+                                        }
+                                        extractValues(value)
+                                    }
+                                } else if (obj instanceof List) {
+                                    obj.each { extractValues(it) }
+                                }
+                            }
+
+                            extractValues(response)
+
+                            if (!jobInfo.jobid || !jobInfo.retcode) {
+                                error("Could not retrieve compilation JOBID or return code for ${memberName}. Check Zowe JSON response.")
+                            }
+
+                            echo "Compilation JOBID : ${jobInfo.jobid}"
+                            echo "Compilation RC    : ${jobInfo.retcode}"
+
+                            // Check compilation return code
+
+                            def rcMatch = jobInfo.retcode.toString() =~ /(\d+)\s*$/
+
+                            if (!rcMatch.find()) {
+                                error("Compilation failed for ${memberName}. RC: ${jobInfo.retcode}")
+                            }
+
+                            int compileRC = rcMatch.group(1).toInteger()
+
+                            if (compileRC > env.MAX_COMPILE_RC.toInteger()) {
+                                error("COBOL compilation failed for ${memberName}. RC=${compileRC}")
+                            }
+
+                            echo "Compilation successful for ${memberName}"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Execute COBOL') {
+            when {
+                expression {
+                    return env.COBOL_FILES?.trim()
+                }
+            }
+
+            steps {
+                script {
+
+                    def files = env.COBOL_FILES.split(',')
+
+                    withCredentials([
+                        usernamePassword(
+                            credentialsId: 'zosmf-credentials',
+                            usernameVariable: 'ZOS_USER',
+                            passwordVariable: 'ZOS_PASS'
+                        )
+                    ]) {
+
+                        files.each { file ->
+
+                            def fileName = file.tokenize('/').last()
+
+                            def memberName = fileName
+                                .substring(0, fileName.lastIndexOf('.'))
+                                .toUpperCase()
+
+                            echo "=================================="
+                            echo "EXECUTING COBOL"
+                            echo "Member: ${memberName}"
+                            echo "=================================="
+
+                            // Submit execution JCL
+
+                            def output = bat(
+                                script: """
+                                    @zowe zos-jobs submit data-set "${RUN_JCL}" ^
+                                    --jcl-symbols "MEMBER=${memberName}" ^
+                                    --host %ZOS_HOST% ^
+                                    --port %ZOS_PORT% ^
+                                    --user %ZOS_USER% ^
+                                    --password %ZOS_PASS% ^
+                                    --reject-unauthorized false ^
+                                    --wait-for-output ^
+                                    --rfj
+                                """,
+                                returnStdout: true
+                            ).trim()
+
+                            echo "Execution Job Response:"
+                            echo output
+
+                            def response = new groovy.json.JsonSlurperClassic().parseText(output)
+
+                            def jobInfo = [:]
+
+                            def extractValues
+                            extractValues = { obj ->
+                                if (obj instanceof Map) {
+                                    obj.each { key, value ->
+                                        if (key.toString().equalsIgnoreCase('jobid')) {
+                                            jobInfo.jobid = value
+                                        }
+                                        if (key.toString().equalsIgnoreCase('retcode')) {
+                                            jobInfo.retcode = value
+                                        }
+                                        extractValues(value)
+                                    }
+                                } else if (obj instanceof List) {
+                                    obj.each { extractValues(it) }
+                                }
+                            }
+
+                            extractValues(response)
+
+                            if (!jobInfo.jobid || !jobInfo.retcode) {
+                                error("Could not retrieve execution JOBID or return code for ${memberName}. Check Zowe JSON response.")
+                            }
+
+                            echo "Execution JOBID : ${jobInfo.jobid}"
+                            echo "Execution RC    : ${jobInfo.retcode}"
+
+                            def rcMatch = jobInfo.retcode.toString() =~ /(\d+)\s*$/
+
+                            if (!rcMatch.find()) {
+                                error("Execution failed for ${memberName}. RC: ${jobInfo.retcode}")
+                            }
+
+                            int runRC = rcMatch.group(1).toInteger()
+
+                            if (runRC > env.MAX_RUN_RC.toInteger()) {
+                                error("COBOL execution failed for ${memberName}. RC=${runRC}")
+                            }
+
+                            echo "COBOL execution successful for ${memberName}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+
+        success {
+            echo '=================================='
+            echo 'JENKINS PIPELINE SUCCESSFUL'
+            echo 'COBOL COMPILE AND EXECUTION PASSED'
+            echo '=================================='
+        }
+
+        failure {
+            echo '=================================='
+            echo 'JENKINS PIPELINE FAILED'
+            echo 'Check compilation or execution job'
+            echo '=================================='
+        }
+
+        always {
+            echo 'Jenkins pipeline execution completed.'
+        }
+    }
+}
