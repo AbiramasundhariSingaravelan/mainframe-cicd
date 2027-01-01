@@ -18,7 +18,7 @@
            DISPLAY "Enter Emp Salary: ".
            ACCEPT WS-SALARY.
 
-           COMPUTE WS-BONUS = WS-SALARY * 0.15.
+           COMPUTE WS-BONUS = WS-SALARY * 0.25.
            COMPUTE WS-TOTAL-SALARY = WS-SALARY + WS-BONUS.
 
            DISPLAY "-----------------------------".
